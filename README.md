@@ -123,7 +123,18 @@ inner_wrapper = ""
 
 ---
 
-## Benchmark
+## Benchmarks
+
+### 1. Cross-Project Reuse (`hello-win-app` → `bye-win-app`)
+
+Two separate Windows GUI apps sharing `eframe 0.28.1`, `tokio 1.54.1`, and `serde_json 1.0.154`, with different unique dependencies (`clap` vs. `blake3` + `anyhow`), measured with `rlib-link` only (`inner_wrapper` disabled):
+
+| Project | Role | Build Time | Cache Delta | Space Saved |
+| :--- | :--- | :---: | :---: | :---: |
+| **`hello-win-app`** (`eframe` + `tokio` + `serde_json` + `clap`) | Cold | **40.74s** | +138 cached *(+48 already in `D:\.rlib-link-cache`)* | 0 B |
+| **`bye-win-app`** (`eframe` + `tokio` + `serde_json` + `blake3` + `anyhow`) | **Warm** | **10.40s** *(3.9× faster, -74.5%)* | **121 hits**, only **9 new misses** | **447.36 MiB** |
+
+### 2. Warm Rebuild vs. `sccache` (155-Crate Project)
 
 Measured on a real-world 155-crate Windows project (`cargo build --offline` into two fresh `target/` directories `t1` and `t2` on the same NTFS volume):
 

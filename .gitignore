@@ -4,10 +4,10 @@
 .DS_Store
 Thumbs.db
 doc/
+test/
 .idea/
 .vscode/
 .agents/
 .gemini/
 .cursor/
 .agent/
-test/

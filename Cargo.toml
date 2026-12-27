@@ -1,6 +1,6 @@
 [package]
 name = "rlib-link"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A zero-configuration, cross-platform Rust build deduplicator using RUSTC_WRAPPER and filesystem hardlinks"
 license = "MIT OR Apache-2.0"
@@ -8,6 +8,7 @@ readme = "README.md"
 keywords = ["rustc-wrapper", "build-cache", "hardlink", "deduplication", "compile-speed"]
 categories = ["development-tools", "development-tools::cargo-plugins", "command-line-utilities"]
 repository = "https://github.com/NTT1906/rlib-link"
+exclude = ["test/", "doc/"]
 
 [dependencies]
 blake3 = "1.8"
