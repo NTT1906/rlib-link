@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 use crate::artifacts::{discover_native_out_files, discover_outputs, parse_dep_info};
 use crate::debug_log;
 use crate::fingerprint::{
-    compute_cache_key, hash_file, load_native_hash_mode, rustc_version_verbose, strip_toml_comment,
+    compute_cache_key, hash_file, load_native_hash_mode, load_verify_integrity,
+    rustc_version_verbose, strip_toml_comment,
 };
 use crate::platform::{cache_dir_for_path, default_cache_dir};
 use crate::store::{CacheStore, SourceRecord};
@@ -247,8 +248,15 @@ fn run_cached(rustc: &str, raw_args: &[String], parsed: &RustcArgs) -> i32 {
     let native_out_dirs = parsed.native_out_dirs();
     let native_files = discover_native_out_files(&native_out_dirs);
     let native_hash_mode = load_native_hash_mode(Some(store.root()));
+    let verify_integrity = load_verify_integrity(Some(store.root()));
 
-    let key = match compute_cache_key(&rustc_vv, parsed, &native_files, native_hash_mode) {
+    let key = match compute_cache_key(
+        &rustc_vv,
+        parsed,
+        &native_files,
+        native_hash_mode,
+        Some(store.root()),
+    ) {
         Ok(k) => k,
         Err(e) => {
             debug_log!("fingerprint failed ({}), passing through", e);
@@ -259,7 +267,7 @@ fn run_cached(rustc: &str, raw_args: &[String], parsed: &RustcArgs) -> i32 {
 
     // Fast path avoids taking an advisory file lock on warm cache hits.
     if let Some(mut manifest) = store.load_manifest(&key)
-        && store.verify_manifest(&manifest)
+        && store.verify_manifest(&manifest, verify_integrity)
         && let Ok(bytes) = store.materialize(&mut manifest, out_dir, &native_out_dirs)
     {
         debug_log!("HIT  {} ({}, {} bytes)", crate_name, &key[..12], bytes);
@@ -278,7 +286,7 @@ fn run_cached(rustc: &str, raw_args: &[String], parsed: &RustcArgs) -> i32 {
 
     // Re-check after locking in case another worker populated the entry while we waited.
     if let Some(mut manifest) = store.load_manifest(&key)
-        && store.verify_manifest(&manifest)
+        && store.verify_manifest(&manifest, verify_integrity)
         && let Ok(bytes) = store.materialize(&mut manifest, out_dir, &native_out_dirs)
     {
         debug_log!("HIT* {} ({}, {} bytes)", crate_name, &key[..12], bytes);
@@ -334,6 +342,7 @@ fn run_cached(rustc: &str, raw_args: &[String], parsed: &RustcArgs) -> i32 {
                 sources,
                 output.stdout,
                 output.stderr,
+                verify_integrity,
             ) {
                 debug_log!("failed to store cache entry {}: {}", &key[..12], e);
             }

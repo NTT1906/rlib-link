@@ -19,6 +19,140 @@ pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Environment variable overriding `native_hash_mode` from `config.toml`.
 pub const ENV_NATIVE_HASH: &str = "RLIB_NATIVE_HASH";
+/// Environment variable overriding `[cache].verify_integrity` from `config.toml`.
+pub const ENV_VERIFY_INTEGRITY: &str = "RLIB_VERIFY_INTEGRITY";
+
+/// Resolves whether full BLAKE3 artifact integrity hashing is enabled on store/verify.
+///
+/// Precedence: `RLIB_VERIFY_INTEGRITY` (if set) -> `<cache_dir>/config.toml` ->
+/// primary OS cache dir `config.toml` -> `false` (default for fast cold builds).
+pub fn load_verify_integrity(cache_dir: Option<&Path>) -> bool {
+    resolve_verify_integrity(
+        std::env::var(ENV_VERIFY_INTEGRITY).ok().as_deref(),
+        cache_dir,
+    )
+}
+
+fn resolve_verify_integrity(env_override: Option<&str>, cache_dir: Option<&Path>) -> bool {
+    if let Some(v) = env_override {
+        return matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+    }
+    if let Some(dir) = cache_dir
+        && let Some(val) = read_verify_integrity_from_config_toml(&dir.join("config.toml"))
+    {
+        return val;
+    }
+    if let Ok(primary) = default_cache_dir()
+        && let Some(val) = read_verify_integrity_from_config_toml(&primary.join("config.toml"))
+    {
+        return val;
+    }
+    false
+}
+
+fn read_verify_integrity_from_config_toml(path: &Path) -> Option<bool> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_verify_integrity_toml(&content)
+}
+
+fn parse_verify_integrity_toml(content: &str) -> Option<bool> {
+    let mut in_cache_section = false;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_cache_section = section.eq_ignore_ascii_case("cache");
+            continue;
+        }
+        if in_cache_section
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "verify_integrity"
+        {
+            return match v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DigestCacheEntry {
+    path: String,
+    file_size: u64,
+    mtime_nanos: u128,
+    blake3: String,
+}
+
+/// Computes the BLAKE3 digest of `path`, reusing a sharded on-disk cache inside
+/// `cache_dir` keyed by `(canonical_path, size, mtime)`.
+///
+/// Uses a git-style 2-second "racy clean" guard so files modified within the
+/// current filesystem timestamp window are always hashed freshly.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or read.
+pub fn hash_file_cached(path: &Path, cache_dir: &Path) -> io::Result<String> {
+    const RACY_WINDOW_NANOS: u128 = 2_000_000_000;
+
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canon.to_string_lossy().to_string();
+    let (file_size, mtime_nanos) = match file_stamp(&canon) {
+        Ok(s) => s,
+        Err(_) => return hash_file(path),
+    };
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let is_settled = now_nanos.saturating_sub(mtime_nanos) > RACY_WINDOW_NANOS;
+
+    let path_hash = blake3::hash(path_str.as_bytes()).to_hex().to_string();
+    let prefix = path_hash.get(..2).unwrap_or("00");
+    let entry_path = cache_dir
+        .join("digests")
+        .join(prefix)
+        .join(format!("{}.json", path_hash));
+
+    if is_settled
+        && let Ok(raw) = fs::read_to_string(&entry_path)
+        && let Ok(entry) = serde_json::from_str::<DigestCacheEntry>(&raw)
+        && entry.path == path_str
+        && entry.file_size == file_size
+        && entry.mtime_nanos == mtime_nanos
+    {
+        return Ok(entry.blake3);
+    }
+
+    let digest = hash_file(&canon)?;
+    if is_settled {
+        let entry = DigestCacheEntry {
+            path: path_str,
+            file_size,
+            mtime_nanos,
+            blake3: digest.clone(),
+        };
+        if let Ok(json) = serde_json::to_vec(&entry) {
+            let _ = atomic_write(&entry_path, &json);
+        }
+    }
+    Ok(digest)
+}
 
 /// Controls how native C/C++ archives (`.lib`, `.obj`, `.a`) in `-L native=...` are fingerprinted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -448,6 +582,7 @@ pub fn compute_cache_key(
     args: &RustcArgs,
     native_files: &[DiscoveredNativeFile],
     native_hash_mode: NativeHashMode,
+    digest_cache_dir: Option<&Path>,
 ) -> io::Result<String> {
     let mut h = blake3::Hasher::new();
 
@@ -548,7 +683,10 @@ pub fn compute_cache_key(
         feed(&mut h, "extern-name", name);
         if let Some(p) = path_opt {
             if p.is_file() {
-                let dep_hash = hash_file(p)?;
+                let dep_hash = match digest_cache_dir {
+                    Some(dir) => hash_file_cached(p, dir)?,
+                    None => hash_file(p)?,
+                };
                 feed(&mut h, "extern-hash", &dep_hash);
             } else {
                 feed(&mut h, "extern-missing", &p.to_string_lossy());
@@ -646,17 +784,20 @@ mod tests {
         let mut b = make_base_args(&src);
         b.out_dir = Some(r"D:\projB\target\debug\deps".into());
 
-        let k1 = compute_cache_key("rustc 1.98.0", &a, &[], NativeHashMode::Normalize).unwrap();
-        let k2 = compute_cache_key("rustc 1.98.0", &b, &[], NativeHashMode::Normalize).unwrap();
+        let k1 =
+            compute_cache_key("rustc 1.98.0", &a, &[], NativeHashMode::Normalize, None).unwrap();
+        let k2 =
+            compute_cache_key("rustc 1.98.0", &b, &[], NativeHashMode::Normalize, None).unwrap();
         assert_eq!(k1, k2, "different --out-dir must share the same cache key");
 
         let k_rustc =
-            compute_cache_key("rustc 1.99.0", &a, &[], NativeHashMode::Normalize).unwrap();
+            compute_cache_key("rustc 1.99.0", &a, &[], NativeHashMode::Normalize, None).unwrap();
         assert_ne!(k1, k_rustc, "compiler version change must change key");
 
         let mut c = a.clone();
         c.cfgs.push("feature=\"extra\"".into());
-        let k_cfg = compute_cache_key("rustc 1.98.0", &c, &[], NativeHashMode::Normalize).unwrap();
+        let k_cfg =
+            compute_cache_key("rustc 1.98.0", &c, &[], NativeHashMode::Normalize, None).unwrap();
         assert_ne!(k1, k_cfg, "feature cfg change must change key");
 
         let _ = fs::remove_dir_all(&dir);
@@ -806,17 +947,51 @@ native_hash_mode = "strict" # inline comment
 
         // Normalize ignores flag_check.obj
         let k_norm_with =
-            compute_cache_key("rustc 1.98.0", &args, &nf, NativeHashMode::Normalize).unwrap();
+            compute_cache_key("rustc 1.98.0", &args, &nf, NativeHashMode::Normalize, None).unwrap();
         let k_norm_without =
-            compute_cache_key("rustc 1.98.0", &args, &[], NativeHashMode::Normalize).unwrap();
+            compute_cache_key("rustc 1.98.0", &args, &[], NativeHashMode::Normalize, None).unwrap();
         assert_eq!(k_norm_with, k_norm_without);
 
         // Strict still hashes flag_check.obj
         let k_strict_with =
-            compute_cache_key("rustc 1.98.0", &args, &nf, NativeHashMode::Strict).unwrap();
+            compute_cache_key("rustc 1.98.0", &args, &nf, NativeHashMode::Strict, None).unwrap();
         let k_strict_without =
-            compute_cache_key("rustc 1.98.0", &args, &[], NativeHashMode::Strict).unwrap();
+            compute_cache_key("rustc 1.98.0", &args, &[], NativeHashMode::Strict, None).unwrap();
         assert_ne!(k_strict_with, k_strict_without);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_verify_integrity_toml_and_env_precedence() {
+        let toml = "[cache]\nverify_integrity = true # check checksums\n";
+        assert_eq!(parse_verify_integrity_toml(toml), Some(true));
+        let toml_false = "[cache]\nverify_integrity = false\n";
+        assert_eq!(parse_verify_integrity_toml(toml_false), Some(false));
+
+        let dir = std::env::temp_dir().join(format!("rlib_link_vi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), toml).unwrap();
+
+        assert!(resolve_verify_integrity(None, Some(&dir)));
+        assert!(!resolve_verify_integrity(Some("0"), Some(&dir)));
+        assert!(resolve_verify_integrity(Some("true"), Some(&dir)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_file_cached_matches_direct_hash() {
+        let dir = std::env::temp_dir().join(format!("rlib_link_hc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dep.rlib");
+        fs::write(&file, b"rlib-contents-123").unwrap();
+
+        let direct = hash_file(&file).unwrap();
+        let cached = hash_file_cached(&file, &dir).unwrap();
+        assert_eq!(direct, cached);
 
         let _ = fs::remove_dir_all(&dir);
     }

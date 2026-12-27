@@ -23,7 +23,8 @@ A zero-configuration, cross-platform Rust build deduplicator forked from **[fuji
 - **Zero-config `RUSTC_WRAPPER`:** Works with `cargo build`, `cargo check`, `cargo test`, and `rust-analyzer` without `rlib.list` or wrapper commands. Local workspace crates, binaries, tests, build scripts, incremental builds, and compiler probes pass straight through to `rustc`.
 - **Zero-copy hardlink storage:** Hardlinks cached `.rlib`, `.rmeta`, `.d`, and `proc-macro` shared libraries (`.dll`/`.so`/`.dylib`, plus MSVC `.dll.lib`/`.dll.exp`/`.pdb` when present) directly into `target/<profile>/deps/`.
 - **Cross-volume Windows support:** Automatically maintains per-drive cache pools (e.g., `D:\.rlib-link-cache`) so hardlinks stay zero-copy on every drive, with atomic copy fallback on cross-device errors (`EXDEV` / `ERROR_NOT_SAME_DEVICE`).
-- **Content-addressed BLAKE3 fingerprinting:** Hashes `rustc -Vv` (memoized and invalidated by compiler binary size/mtime), normalized flags/features/`-C`/`-Z`, relevant env vars (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_CFG_*`, `CARGO_FEATURE_*`), crate root, transitive `--extern` file digests, and `-L native=...` `OUT_DIR` artifacts. Excludes `--out-dir` so separate workspaces share entries.
+- **Content-addressed BLAKE3 fingerprinting:** Hashes `rustc -Vv` (memoized and invalidated by compiler binary size/mtime), normalized flags/features/`-C`/`-Z`, relevant env vars (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_CFG_*`, `CARGO_FEATURE_*`), crate root, transitive `--extern` file digests (via a sharded per-path cache with a 2s racy-clean guard), and `-L native=...` `OUT_DIR` artifacts. Excludes `--out-dir` so separate workspaces share entries.
+- **Fast cold builds with optional integrity hashing (`verify_integrity`):** Skips redundant post-compile artifact hashing by default for faster cold builds; enable `[cache].verify_integrity = true` (or `RLIB_VERIFY_INTEGRITY=1`) to record and verify BLAKE3 digests on cached artifacts against silent same-size corruption.
 - **Configurable `-sys` native hashing (`native_hash_mode`):**
   - `normalize` *(default)* — Masks `ar` (`.lib`/`.a`) member timestamps (`16..28`) and COFF header `TimeDateStamp` fields (standard `.obj` at `4..8`, BigObj and import headers at `8..12`) without extra heap copies, skips `cc` `flag_check.*` probe files, and strictly strips `^[0-9a-fA-F]{16}-` `cc` path-hash prefixes on `.o`/`.obj` names (including inside `ar` `//` extended longname tables). Falls back to raw bytes for unrecognized/malformed formats.
   - `strict` — Hashes exact raw bytes of every `-L native=...` artifact as-is. *(Users can set `CFLAGS=/Brepro` externally for deterministic MSVC output.)*
@@ -96,6 +97,8 @@ Create `config.toml` inside your cache directory (check `rlib-link config` for t
 [cache]
 # Options: "normalize" (default), "strict", "ignore"
 native_hash_mode = "normalize"
+# Record & verify full BLAKE3 digests on cached artifacts (slower cold builds; catches same-size corruption).
+verify_integrity = false
 
 [wrapper]
 # Optional fallback wrapper (e.g. "sccache") for cache misses and pass-through targets.
@@ -113,9 +116,21 @@ inner_wrapper = ""
 | :--- | :--- |
 | `RLIB_LINK_CACHE_DIR` | Override the cache root directory (disables automatic per-drive pooling). |
 | `RLIB_NATIVE_HASH` | Override `native_hash_mode` (`normalize`, `strict`, `ignore`). |
+| `RLIB_VERIFY_INTEGRITY` | Override `[cache].verify_integrity` (`1`/`true` to enable, `0`/`false` to disable). |
 | `RLIB_INNER_WRAPPER` | Override `[wrapper].inner_wrapper` (e.g. `sccache`). Set to `""` to force direct `rustc` execution. |
 | `RLIB_LINK_DISABLE` | Set to `1` to bypass caching and pass all invocations straight to `rustc`. |
 | `RLIB_LINK_DEBUG` | Set to `1` to print hit/miss/pass-through diagnostics to stderr. |
+
+---
+
+## Benchmark
+
+Measured on a real-world 155-crate Windows project (`cargo build --offline` into two fresh `target/` directories `t1` and `t2` on the same NTFS volume):
+
+| Tool | Warm Rebuild (`t2`) | Cache Hit Rate | Disk Space Saved (`t2`) |
+| :--- | :---: | :---: | :---: |
+| **`sccache` only** | 18.36s | — | 0 B (copies into every `target/`) |
+| **`rlib-link` (+ `sccache` fallback)** | **10.49s** *(1.75× faster)* | **149 / 155 (96.1%)** | **476.5 MiB** (`499,646,048` B) |
 
 ---
 

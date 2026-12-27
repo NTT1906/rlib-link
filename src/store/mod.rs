@@ -18,7 +18,8 @@ use crate::platform::{
 pub struct ArtifactRecord {
     pub file_name: String,
     pub size: u64,
-    pub blake3: String,
+    #[serde(default)]
+    pub blake3: Option<String>,
     pub is_dep_info: bool,
 }
 
@@ -27,7 +28,8 @@ pub struct NativeRecord {
     pub dir_index: usize,
     pub rel_path: String,
     pub size: u64,
-    pub blake3: String,
+    #[serde(default)]
+    pub blake3: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +142,10 @@ impl CacheStore {
     }
 
     /// Verifies that all cached artifact files exist and all recorded source files still match.
-    pub fn verify_manifest(&self, manifest: &CacheManifest) -> bool {
+    ///
+    /// When `verify_integrity` is `true`, also re-hashes any artifact that has a stored
+    /// BLAKE3 digest to catch silent same-size corruption.
+    pub fn verify_manifest(&self, manifest: &CacheManifest, verify_integrity: bool) -> bool {
         let art_dir = self.artifacts_dir(&manifest.key);
         for art in &manifest.artifacts {
             let p = art_dir.join(&art.file_name);
@@ -149,6 +154,12 @@ impl CacheStore {
             };
             if meta.len() != art.size {
                 return false;
+            }
+            if verify_integrity && let Some(ref expected) = art.blake3 {
+                match hash_file(&p) {
+                    Ok(actual) if &actual == expected => {}
+                    _ => return false,
+                }
             }
         }
         let nat_dir = self.native_dir(&manifest.key);
@@ -235,6 +246,7 @@ impl CacheStore {
         sources: Vec<SourceRecord>,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        verify_integrity: bool,
     ) -> io::Result<CacheManifest> {
         let art_dir = self.artifacts_dir(key);
         fs::create_dir_all(&art_dir)?;
@@ -243,7 +255,11 @@ impl CacheStore {
         for art in artifacts {
             let dst = art_dir.join(&art.file_name);
             link_or_copy(&art.path, &dst)?;
-            let digest = hash_file(&dst)?;
+            let digest = if verify_integrity {
+                Some(hash_file(&dst)?)
+            } else {
+                None
+            };
             art_records.push(ArtifactRecord {
                 file_name: art.file_name.clone(),
                 size: art.size,
@@ -257,7 +273,11 @@ impl CacheStore {
         for nf in native_files {
             let dst = nat_root.join(nf.dir_index.to_string()).join(&nf.rel_path);
             link_or_copy(&nf.abs_path, &dst)?;
-            let digest = hash_file(&dst)?;
+            let digest = if verify_integrity {
+                Some(hash_file(&dst)?)
+            } else {
+                None
+            };
             nat_records.push(NativeRecord {
                 dir_index: nf.dir_index,
                 rel_path: nf.rel_path.to_string_lossy().to_string(),
@@ -359,4 +379,77 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_and_verify_respect_verify_integrity_flag() {
+        let dir = std::env::temp_dir().join(format!("rlib_link_store_vi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let out_file = dir.join("libdemo.rlib");
+        fs::write(&out_file, b"ABCDEFGH").unwrap();
+        let artifacts = vec![DiscoveredArtifact {
+            file_name: "libdemo.rlib".to_string(),
+            path: out_file,
+            size: 8,
+            is_dep_info: false,
+        }];
+
+        let store = CacheStore::new(dir.join("cache"));
+
+        // Fast mode skips artifact hashing.
+        let m_fast = store
+            .store_entry(
+                "aa1111111111",
+                "demo",
+                false,
+                None,
+                &artifacts,
+                &[],
+                vec![],
+                vec![],
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert!(m_fast.artifacts[0].blake3.is_none());
+        assert!(store.verify_manifest(&m_fast, false));
+        assert!(store.verify_manifest(&m_fast, true));
+
+        // Strict integrity mode records hash and catches same-size corruption.
+        let m_strict = store
+            .store_entry(
+                "bb2222222222",
+                "demo",
+                false,
+                None,
+                &artifacts,
+                &[],
+                vec![],
+                vec![],
+                vec![],
+                true,
+            )
+            .unwrap();
+        assert!(m_strict.artifacts[0].blake3.is_some());
+        assert!(store.verify_manifest(&m_strict, true));
+
+        let cached = store.artifacts_dir("bb2222222222").join("libdemo.rlib");
+        fs::write(&cached, b"ZZZZZZZZ").unwrap();
+        assert!(
+            store.verify_manifest(&m_strict, false),
+            "size-only check passes when integrity verification is disabled"
+        );
+        assert!(
+            !store.verify_manifest(&m_strict, true),
+            "integrity check catches same-size corruption"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

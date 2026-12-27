@@ -201,6 +201,11 @@ pub fn run_config() {
         "Native hash mode: {} (override via RLIB_NATIVE_HASH or [cache].native_hash_mode in config.toml)",
         mode.as_str()
     );
+    let verify_integrity = crate::fingerprint::load_verify_integrity(None);
+    println!(
+        "Verify integrity: {} (override via RLIB_VERIFY_INTEGRITY or [cache].verify_integrity in config.toml)",
+        verify_integrity
+    );
     let inner = crate::wrapper::load_inner_wrapper(None);
     println!(
         "Inner wrapper: {} (override via RLIB_INNER_WRAPPER or [wrapper].inner_wrapper in config.toml)",
