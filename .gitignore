@@ -10,3 +10,4 @@ doc/
 .gemini/
 .cursor/
 .agent/
+test/
