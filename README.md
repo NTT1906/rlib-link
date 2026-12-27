@@ -1,148 +1,115 @@
-# RLib (Rust Precompiled Library Manager)
+# rlib-link
 
-**RLib** is a lightweight, zero-overhead development tool for Rust that precompiles crates and shares them dynamically across all your local projects. It eliminates the need for every single Rust project to compile the same massive dependencies from scratch, even in initial compilation.
+A zero-configuration, cross-platform Rust build deduplicator forked from **[fuji-184/RLib](https://github.com/fuji-184/RLib)**.
 
----
-
-## Key Benefits
-
-### 1. Lightning-Fast Compilations & Universal Reuse
-
-Once a library (such as `tokio` or `serde`) is compiled via RLib, it is stored in a centralized location (`~/.rlib`). The precompiled crate can be reused across any number of Rust projects in any directory. The initial and subsequent builds skip dependency compilation entirely, dropping build times significantly.
-
-### 2. Massive Disk Space Savings
-
-Standard Rust development creates a massive `target` folder for every single project, often duplicating gigabytes of compiled dependencies. RLib acts as a shared ledger, multiple projects reference the exact same precompiled `.rlib` binaries, saving massive amounts of SSD space.
-
-### 3. Protection Against `cargo clean`
-
-When running `cargo clean` on a project, Cargo wipes out the local `target` directory, forcing a complete re-compilation of every dependency on the next run. With RLib, the precompiled crates reside safely outside the project workspace. Running `cargo clean` will **never** delete the cached crates, they remain intact until they are explicitly removed manually using RLib commands.
-
-### 4. Advanced Compiler & Linker speed Optimization Under the Hood
-
-RLib automatically builds the crates using highly efficient defaults, including the `cranelift` codegen backend on nightly for near-instant compilation, and high-performance linkers like `mold` or `lld` to eliminate link-time bottlenecks. It also supports alternative memory allocators (`mimalloc` / `tcmalloc`) for the compiler.
+`rlib-link` operates as a transparent `RUSTC_WRAPPER` that caches compiled external registry/git dependencies in a content-addressed BLAKE3 store and materializes them into each project's `target/` directory using filesystem **hardlinks** — keeping **1 physical copy** on disk across all your projects on the same volume.
 
 ---
 
-## Comparison to sccache
+## Comparison
 
-While tools like `sccache` (Mozilla's compiler cache) solve a similar problem, RLib approaches dependency management differently:
-
-| Feature | RLib | sccache |
-| --- | --- | --- |
-| **Overhead** | **Zero Overhead.** Direct path pass via compiler flags. Serverless, runs instantly as a direct CLI tool | **Compression and Client-Server Overhead.** Incurs time costs compressing and decompressing cache artifacts. Using Client-Server Model that requires background daemon process, introducing communication overhead over networking while the background server consumes resources |
-| **Granularity** | **Fine-Grained Management.** Explicit control over which library versions and exact features are active or removed. | **Implicit Caching.** Automatic global matching based on hashes, hard to inspect or manually prune specific libraries. |
-| **Storage Security** | Completely immune to local `cargo clean`. | Immune to local `cargo clean` but vulnerable to automatic cache size evictions. |
-
----
-
-## Installation
-
-```bash
-cargo install --git https://github.com/fuji-184/RLib
-```
+| Dimension | Original RLib | sccache | `rlib-link` |
+| :--- | :--- | :--- | :--- |
+| **CLI & Workflow** | Manual wrapper (`rlib this cargo`) & `rlib.list` | Transparent `RUSTC_WRAPPER` | **Transparent `RUSTC_WRAPPER`** |
+| **Disk Deduplication** | Single copy in `~/.rlib` via manual `--extern` | Compressed cache + duplicate copies in every `target/` | **1 physical copy total** via hardlinks into `target/<profile>/deps/` |
+| **IDE Support** | Bypassed by `rust-analyzer` | Full support | **Full support** (accelerates `cargo check` / `rust-analyzer`) |
+| **OS Support** | Unix-centric (`~/.rlib`, `mold`) | Cross-platform | **Windows 11, macOS, and Linux** |
+| **Native & Macro Crates** | `.rlib` only | C/C++ objects; skips proc-macros | **`.rlib`, `.rmeta`, `.d`, proc-macros, and `-sys` `OUT_DIR` snapshots** |
 
 ---
 
-## Command Reference
+## Features
 
-### Initialization
-
-* `rlib init`
-Creates both `rlib.config` and `rlib.list` templates in the current directory with optimal defaults.
-* `rlib init list`
-Generates only the `rlib.list` tracking file in the current directory.
-* `rlib init config`
-Generates only the `rlib.config` compiler/linker configuration file.
-
-### Local Project Management (Current Directory)
-
-* `rlib this add <key>`
-Appends a specific precompiled library key to the local `rlib.list` file (automatically prevents duplicates).
-* `rlib this remove <key>`
-Removes a specific library key from the local `rlib.list` file.
-* `rlib this print`
-Prints all active, non-commented keys currently tracked in the local `rlib.list`.
-* `rlib this print for cargo`
-Clears the terminal and outputs exact `Cargo.toml` dependency lines ready for copy-pasting.
-* `rlib this <cargo sub-command...> [nightly]`
-A wrapper shortcut that executes any Cargo command (e.g., `check`, `run`, `build`) on the current project while passing all precompiled libraries.
-
-### Global Cache Management
-
-* `rlib <lib_name> [features=a,b,c]`
-Compiles `<lib_name>` with specified features as a standalone release binary, moves it to the global storage, and updates the index.
-* `rlib <lib_name_1> [features=...] <lib_name_2> [features=...] ...`
-**[Multi-Library Build]** Compiles multiple libraries within a single compilation cycle. Artifacts are bundled into a shared cache folder linked by hyphens (-). It groups combination of libraries and prevents dependency conflict. For example, if an Axum rlib is compiled with Tokio version 1.5.2, while the user inputs that Axum rlib with Tokio rlib 1.5.3, the compiler will throw an error because Axum rlib looks for Tokio 1.5.2 but it is not available. By grouping them, it just needs to pass this rlib group to successfully use compatible Axum and Tokio rlibs.
-* `rlib list`
-Lists all available precompiled library keys stored globally in `~/.rlib/list.json`.
-* `rlib list <file.list>`
-Prints the active keys listed inside a specific custom `.list` file path.
-* `rlib remove <key>`
-Deletes the precompiled binaries from disk and purges the key entry from `~/.rlib/list.json`.
+- **Zero-config `RUSTC_WRAPPER`:** Works with `cargo build`, `cargo check`, `cargo test`, and `rust-analyzer` without `rlib.list` or wrapper commands. Local workspace crates, binaries, tests, build scripts, incremental builds, and compiler probes pass straight through to `rustc`.
+- **Zero-copy hardlink storage:** Hardlinks cached `.rlib`, `.rmeta`, `.d`, and `proc-macro` shared libraries (`.dll`/`.so`/`.dylib`, plus MSVC `.dll.lib`/`.dll.exp`/`.pdb` when present) directly into `target/<profile>/deps/`.
+- **Cross-volume Windows support:** Automatically maintains per-drive cache pools (e.g., `D:\.rlib-link-cache`) so hardlinks stay zero-copy on every drive, with atomic copy fallback on cross-device errors (`EXDEV` / `ERROR_NOT_SAME_DEVICE`).
+- **Content-addressed BLAKE3 fingerprinting:** Hashes `rustc -Vv` (memoized and invalidated by compiler binary size/mtime), normalized flags/features/`-C`/`-Z`, relevant env vars (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_CFG_*`, `CARGO_FEATURE_*`), crate root, transitive `--extern` file digests, and `-L native=...` `OUT_DIR` artifacts. Excludes `--out-dir` so separate workspaces share entries.
+- **Configurable `-sys` native hashing (`native_hash_mode`):**
+  - `normalize` *(default)* — Masks `ar` (`.lib`/`.a`) member timestamps (`16..28`) and COFF header `TimeDateStamp` fields (standard `.obj` at `4..8`, BigObj and import headers at `8..12`) without extra heap copies, skips `cc` `flag_check.*` probe files, and strictly strips `^[0-9a-fA-F]{16}-` `cc` path-hash prefixes on `.o`/`.obj` names (including inside `ar` `//` extended longname tables). Falls back to raw bytes for unrecognized/malformed formats.
+  - `strict` — Hashes exact raw bytes of every `-L native=...` artifact as-is. *(Users can set `CFLAGS=/Brepro` externally for deterministic MSVC output.)*
+  - `ignore` — Skips `-L native=...` archive contents while still hashing crate flags, features, and `rustc` args. Fastest for large `-sys` crates, though unsafe if local C/C++ sources or system headers change without a crate version/feature bump.
+- **Reference-counted garbage collection (`gc`):** Uses OS hardlink counts (`nlink` via `GetFileInformationByHandle` on Windows / `MetadataExt::nlink()` on Unix) to safely detect and remove orphaned entries (`nlink == 1`), plus `--max-size` LRU eviction.
+- **Concurrency & safety:** Uses `fs2` per-key advisory locks, atomic temp-to-rename writes, unlink-before-link immutability, Windows `@argfile` expansion, extended-length `\\?\` path normalization, and stdout/stderr JSON replay with `out_dir` rewriting.
 
 ---
 
-## Step-by-Step Usage Guide
+## Quick Start
 
-Follow this walkthrough to initialize a project, precompile a heavy library, link it, and run a project with zero build latency.
-
-### Step 1: Initialize the project folder
-
-Navigate to your current Rust project workspace and generate the local configuration files:
+### Build & Install
 
 ```bash
-rlib init
+cargo install --path .
 ```
 
-### Step 2: Check available precompiled libraries
+### Enable as `RUSTC_WRAPPER`
 
-Check if the needed library is already compiled globally on the machine:
+**PowerShell (Windows):**
+```powershell
+$env:RUSTC_WRAPPER = "rlib-link"
+cargo build
+```
+
+**Bash / Zsh (Linux / macOS):**
+```bash
+export RUSTC_WRAPPER=rlib-link
+cargo build
+```
+
+**Persistent (`~/.cargo/config.toml`):**
+```toml
+[build]
+rustc-wrapper = "rlib-link"
+```
+
+---
+
+## CLI Commands
 
 ```bash
-rlib list
+# Show resolved cache directories, OS info, and active native_hash_mode
+rlib-link config
+
+# Show cache hit rates, entry counts, orphan count, and estimated space saved
+rlib-link stats
+
+# Dry-run orphan garbage collection (entries with nlink == 1)
+rlib-link gc --orphans --dry-run
+
+# Remove orphaned entries
+rlib-link gc --orphans
+
+# Evict least-recently-used entries to stay under 10 GiB
+rlib-link gc --max-size 10G
+
+# Clear all cache pools
+rlib-link clean --yes
 ```
 
-### Step 3: Compile a library (If not already cached)
+---
 
-If `list.json` is empty or doesn't have the library version/feature variant you need, compile it using RLib. Let's precompile `tokio` with all features enabled:
+## Configuration
 
-```bash
-rlib tokio features=full
+Create `config.toml` inside your cache directory (check `rlib-link config` for the exact path — `%LOCALAPPDATA%\rlib-link\config.toml` on Windows, `~/Library/Caches/rlib-link/config.toml` on macOS, `~/.cache/rlib-link/config.toml` on Linux). When using a per-drive pool (e.g., `D:\.rlib-link-cache\config.toml`), that file takes precedence over the primary OS cache directory:
 
+```toml
+[cache]
+# Options: "normalize" (default), "strict", "ignore"
+native_hash_mode = "normalize"
 ```
 
-*This handles the build automatically and isolates the artifacts globally.*
+> **Note (Windows MSVC `-sys` crates):** Cargo runs `build.rs` directly outside `RUSTC_WRAPPER`. Even with `normalize` masking `ar`/COFF timestamps, `flag_check.*` probes, and `<16-hex>-` `cc` prefixes, some MSVC `.lib`/`.obj` payloads still embed workspace paths (such as CodeView debug records) and may miss across separate `target/` directories. Use `RLIB_NATIVE_HASH=ignore` (or `native_hash_mode = "ignore"`) when you want maximum cross-workspace reuse on those crates.
 
-### Step 4: Verify and copy the generated key
+### Environment Variables
 
-Run the list command again to see the newly generated lookup key:
+| Variable | Description |
+| :--- | :--- |
+| `RLIB_LINK_CACHE_DIR` | Override the cache root directory (disables automatic per-drive pooling). |
+| `RLIB_NATIVE_HASH` | Override `native_hash_mode` (`normalize`, `strict`, `ignore`). |
+| `RLIB_LINK_DISABLE` | Set to `1` to bypass caching and pass all invocations straight to `rustc`. |
+| `RLIB_LINK_DEBUG` | Set to `1` to print hit/miss/pass-through diagnostics to stderr. |
 
-```bash
-rlib list
-```
+---
 
-**Output Example:**
+## License
 
-```text
-[rlib] Entries in ~/.rlib/list.json (1):
-  tokio_1_38_0_full
-```
-
-Copy that key string (`tokio_1_38_0_full`).
-
-### Step 5: Add the key to the local workspace rlib.list
-
-Register that specific cached binary to your current workspace directory's `rlib.list` file:
-
-```bash
-rlib this add tokio_1_38_0_full
-```
-
-### Step 6: Run cargo command
-
-Run, check, or build your project instantly. RLib hooks into the compiler environment variables, bypassing standard dependency compilation pipelines:
-
-```bash
-rlib this cargo run
-```
+Dual-licensed under `MIT OR Apache-2.0`.
