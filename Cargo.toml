@@ -1,29 +1,37 @@
 [package]
-name = "rlib"
-version = "0.1.0"
+name = "rlib-link"
+version = "0.2.0"
 edition = "2024"
-authors = ["Fuji"]
-description = "A lightweight, zero-overhead development tool for Rust that precompiles crates and shares them dynamically across all local projects"
+description = "A zero-configuration, cross-platform Rust build deduplicator using RUSTC_WRAPPER and filesystem hardlinks"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-keywords = ["precompiled-crate", "build-cache", "compile-speed"]
+keywords = ["rustc-wrapper", "build-cache", "hardlink", "deduplication", "compile-speed"]
 categories = ["development-tools", "development-tools::cargo-plugins", "command-line-utilities"]
 repository = "https://github.com/fuji-184/RLib"
-homepage = "https://github.com/fuji-184/RLib"
 
 [dependencies]
+blake3 = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+fs2 = "0.4"
 mimalloc = { version = "0.1.52", default-features = false }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [[bin]]
-name = "rlib"
+name = "rlib-link"
 path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
 codegen-units = 1
-panic = 'abort'
-lto = 'fat'
+panic = "abort"
+lto = "fat"
 debug = false
 overflow-checks = false

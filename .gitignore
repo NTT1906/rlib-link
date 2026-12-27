@@ -1,0 +1,12 @@
+/target
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+doc/
+.idea/
+.vscode/
+.agents/
+.gemini/
+.cursor/
+.agent/
