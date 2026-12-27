@@ -201,6 +201,11 @@ pub fn run_config() {
         "Native hash mode: {} (override via RLIB_NATIVE_HASH or [cache].native_hash_mode in config.toml)",
         mode.as_str()
     );
+    let inner = crate::wrapper::load_inner_wrapper(None);
+    println!(
+        "Inner wrapper: {} (override via RLIB_INNER_WRAPPER or [wrapper].inner_wrapper in config.toml)",
+        inner.as_deref().unwrap_or("<none>")
+    );
     println!("\nUsage:");
     println!("  RUSTC_WRAPPER=rlib-link cargo build");
     println!("  RUSTC_WRAPPER=rlib-link cargo check");

@@ -109,7 +109,7 @@ fn parse_native_hash_mode_toml(content: &str) -> Option<NativeHashMode> {
     None
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     for (i, ch) in line.char_indices() {

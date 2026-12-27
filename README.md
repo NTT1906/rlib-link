@@ -29,6 +29,7 @@ A zero-configuration, cross-platform Rust build deduplicator forked from **[fuji
   - `strict` — Hashes exact raw bytes of every `-L native=...` artifact as-is. *(Users can set `CFLAGS=/Brepro` externally for deterministic MSVC output.)*
   - `ignore` — Skips `-L native=...` archive contents while still hashing crate flags, features, and `rustc` args. Fastest for large `-sys` crates, though unsafe if local C/C++ sources or system headers change without a crate version/feature bump.
 - **Reference-counted garbage collection (`gc`):** Uses OS hardlink counts (`nlink` via `GetFileInformationByHandle` on Windows / `MetadataExt::nlink()` on Unix) to safely detect and remove orphaned entries (`nlink == 1`), plus `--max-size` LRU eviction.
+- **Optional fallback wrapper chaining (`inner_wrapper`):** On local cache misses and pass-through targets, optionally delegates to another compiler wrapper such as `sccache` (`<wrapper> <rustc> <args...>`) with a built-in self-recursion guard to prevent fork-bombs. Local hardlink cache hits skip both the inner wrapper and `rustc`.
 - **Concurrency & safety:** Uses `fs2` per-key advisory locks, atomic temp-to-rename writes, unlink-before-link immutability, Windows `@argfile` expansion, extended-length `\\?\` path normalization, and stdout/stderr JSON replay with `out_dir` rewriting.
 
 ---
@@ -95,7 +96,14 @@ Create `config.toml` inside your cache directory (check `rlib-link config` for t
 [cache]
 # Options: "normalize" (default), "strict", "ignore"
 native_hash_mode = "normalize"
+
+[wrapper]
+# Optional fallback wrapper (e.g. "sccache") for cache misses and pass-through targets.
+# Empty or whitespace-only disables chaining and invokes `rustc` directly.
+inner_wrapper = ""
 ```
+
+> **Precedence & recursion guard:** `RLIB_INNER_WRAPPER` (even if set to `""`/`"   "` to disable) overrides `<cache_dir>/config.toml`, which overrides the primary OS cache dir `config.toml`. Self-referential values (matching `rlib-link`, `rlib-link.exe`, or the active executable's canonical path) are rejected with a stderr warning and fall back to calling `rustc` directly.
 
 > **Note (Windows MSVC `-sys` crates):** Cargo runs `build.rs` directly outside `RUSTC_WRAPPER`. Even with `normalize` masking `ar`/COFF timestamps, `flag_check.*` probes, and `<16-hex>-` `cc` prefixes, some MSVC `.lib`/`.obj` payloads still embed workspace paths (such as CodeView debug records) and may miss across separate `target/` directories. Use `RLIB_NATIVE_HASH=ignore` (or `native_hash_mode = "ignore"`) when you want maximum cross-workspace reuse on those crates.
 
@@ -105,6 +113,7 @@ native_hash_mode = "normalize"
 | :--- | :--- |
 | `RLIB_LINK_CACHE_DIR` | Override the cache root directory (disables automatic per-drive pooling). |
 | `RLIB_NATIVE_HASH` | Override `native_hash_mode` (`normalize`, `strict`, `ignore`). |
+| `RLIB_INNER_WRAPPER` | Override `[wrapper].inner_wrapper` (e.g. `sccache`). Set to `""` to force direct `rustc` execution. |
 | `RLIB_LINK_DISABLE` | Set to `1` to bypass caching and pass all invocations straight to `rustc`. |
 | `RLIB_LINK_DEBUG` | Set to `1` to print hit/miss/pass-through diagnostics to stderr. |
 
